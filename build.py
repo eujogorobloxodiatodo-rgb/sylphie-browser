@@ -27,6 +27,10 @@ import patches
 from _common import ENCODING, USE_REGISTRY, ExtractorEnum, get_logger
 sys.path.pop(0)
 
+sys.path.insert(0, str(Path(__file__).resolve().parent / 'branding'))
+from apply_branding import apply_branding
+sys.path.pop(0)
+
 _ROOT_DIR = Path(__file__).resolve().parent
 _PATCH_BIN_RELPATH = Path('third_party/git/usr/bin/patch.exe')
 _BUILD_TIMEOUT_EXIT_CODE = 124
@@ -233,6 +237,10 @@ def main():
             patch_bin_path=(source_tree / _PATCH_BIN_RELPATH)
         )
 
+        # Apply the Sylphie Browser name and artwork
+        get_logger().info('Applying branding...')
+        apply_branding(source_tree)
+
         # Substitute domains
         domain_substitution_list = (_ROOT_DIR / 'ungoogled-chromium' / 'domain_substitution.list') if args.tarball else (_ROOT_DIR  / 'domain_substitution.list')
         domain_substitution.apply_substitution(
@@ -366,7 +374,7 @@ def main():
         _run_build_process_timeout(*ninja_commandline, timeout=4.5*60*60)
         # package
         os.chdir(_ROOT_DIR)
-        subprocess.run([sys.executable, 'package.py', '--cpu-arch', '32bit' if args.x86 else 'arm' if args.arm else '64bit'])
+        subprocess.run([sys.executable, 'package.py', '--cpu-arch', '32bit' if args.x86 else 'arm' if args.arm else '64bit'], check=True)
     else:
         _run_build_process(*ninja_commandline)
 
