@@ -1,0 +1,453 @@
+# Keeps the identity shown to web sites stable for each profile.
+#
+# --fingerprint=<number>           same number, same canvas noise, text measures and hidden fonts
+# --fingerprint-timezone=<IANA id> time zone seen by web sites
+#
+# The noise is still turned on by the ungoogled-chromium --fingerprinting-* flags. Differences:
+# * Canvas noise no longer changes on every read, never touches the canvas on the page, and also
+#   covers toBlob() and convertToBlob().
+# * Only edges are changed, by at most 1 level per color, so flat areas stay flat.
+# Fonts that come with Windows are never hidden.
+
+--- a/components/ungoogled/ungoogled_switches.cc
++++ b/components/ungoogled/ungoogled_switches.cc
+@@ -15,4 +15,10 @@ const char kFingerprintingCanvasMeasureTextNoise[] = "fingerprinting-canvas-meas
+ // Enable fingerprinting deception for Canvas image data
+ const char kFingerprintingCanvasImageDataNoise[] = "fingerprinting-canvas-image-data-noise";
+ 
++// Number that keeps the fingerprint of a profile stable
++const char kFingerprint[] = "fingerprint";
++
++// Time zone shown to web sites, such as "America/Maceio"
++const char kFingerprintTimeZone[] = "fingerprint-timezone";
++
+ }  // namespace switches
+--- a/components/ungoogled/ungoogled_switches.h
++++ b/components/ungoogled/ungoogled_switches.h
+@@ -14,6 +14,8 @@ namespace switches {
+ COMPONENT_EXPORT(UNGOOGLED) extern const char kFingerprintingClientRectsNoise[];
+ COMPONENT_EXPORT(UNGOOGLED) extern const char kFingerprintingCanvasMeasureTextNoise[];
+ COMPONENT_EXPORT(UNGOOGLED) extern const char kFingerprintingCanvasImageDataNoise[];
++COMPONENT_EXPORT(UNGOOGLED) extern const char kFingerprint[];
++COMPONENT_EXPORT(UNGOOGLED) extern const char kFingerprintTimeZone[];
+ 
+ }
+ 
+--- a/content/browser/renderer_host/render_process_host_impl.cc
++++ b/content/browser/renderer_host/render_process_host_impl.cc
+@@ -4007,6 +4007,8 @@ void RenderProcessHostImpl::PropagateBrowserCommandLineToRenderer(
+       switches::kEnableWebGLDraftExtensions,
+       switches::kEnableWebGPUDeveloperFeatures,
+       switches::kFileUrlPathAlias,
++      switches::kFingerprint,
++      switches::kFingerprintTimeZone,
+       switches::kFingerprintingClientRectsNoise,
+       switches::kFingerprintingCanvasMeasureTextNoise,
+       switches::kFingerprintingCanvasImageDataNoise,
+--- a/third_party/blink/renderer/core/dom/document.cc
++++ b/third_party/blink/renderer/core/dom/document.cc
+@@ -41,7 +41,7 @@
+ #include "base/i18n/time_formatting.h"
+ #include "base/metrics/histogram_functions.h"
+ #include "base/notreached.h"
+-#include "base/rand_util.h"
++#include "third_party/blink/renderer/platform/sylphie_fingerprint.h"
+ #include "base/strings/stringprintf.h"
+ #include "base/task/single_thread_task_runner.h"
+ #include "base/time/time.h"
+@@ -1064,8 +1064,8 @@ Document::Document(const DocumentInit& initializer,
+   DCHECK(agent_);
+   if (RuntimeEnabledFeatures::FingerprintingClientRectsNoiseEnabled()) {
+     // Precompute -0.0003% to 0.0003% noise factor for get*ClientRect*() fingerprinting
+-    noise_factor_x_ = 1 + (base::RandDouble() - 0.5) * 0.000003;
+-    noise_factor_y_ = 1 + (base::RandDouble() - 0.5) * 0.000003;
++    noise_factor_x_ = 1 + (SylphieFraction("rects-x") - 0.5) * 0.000003;
++    noise_factor_y_ = 1 + (SylphieFraction("rects-y") - 0.5) * 0.000003;
+   }
+   if (base::FeatureList::IsEnabled(features::kDelayAsyncScriptExecution) &&
+       features::kDelayAsyncScriptExecutionDelayByDefaultParam.Get()) {
+--- a/third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.cc
++++ b/third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.cc
+@@ -22,10 +22,12 @@
+ #include "third_party/blink/renderer/platform/graphics/unaccelerated_static_bitmap_image.h"
+ #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
+ #include "third_party/blink/renderer/platform/image-encoders/image_encoder_utils.h"
++#include "third_party/blink/renderer/platform/runtime_enabled_features.h"
+ #include "third_party/blink/renderer/platform/scheduler/public/post_cross_thread_task.h"
+ #include "third_party/blink/renderer/platform/scheduler/public/thread.h"
+ #include "third_party/blink/renderer/platform/scheduler/public/thread_scheduler.h"
+ #include "third_party/blink/renderer/platform/scheduler/public/worker_pool.h"
++#include "third_party/blink/renderer/platform/sylphie_fingerprint.h"
+ #include "third_party/blink/renderer/platform/wtf/cross_thread_functional.h"
+ #include "third_party/blink/renderer/platform/wtf/functional.h"
+ #include "third_party/blink/renderer/platform/wtf/text/base64.h"
+@@ -213,6 +215,14 @@ CanvasAsyncBlobCreator::CanvasAsyncBlobCreator(
+     if (skia_image_->peekPixels(&src_data_)) {
+       static_bitmap_image_loaded_ = true;
+ 
++      SkBitmap noisy;
++      if (RuntimeEnabledFeatures::FingerprintingCanvasImageDataNoiseEnabled() &&
++          SylphieCopyWithCanvasNoise(src_data_, &noisy)) {
++        noisy.setImmutable();
++        skia_image_ = noisy.asImage();
++        CHECK(skia_image_->peekPixels(&src_data_));
++      }
++
+       // Ensure that the size of the to-be-encoded-image does not pass the
+       // maximum size supported by the encoders.
+       int max_dimension = ImageEncoder::MaxDimension(mime_type_);
+--- a/third_party/blink/renderer/core/timezone/timezone_controller.cc
++++ b/third_party/blink/renderer/core/timezone/timezone_controller.cc
+@@ -25,6 +25,7 @@
+ #include "third_party/blink/renderer/platform/runtime_enabled_features.h"
+ #include "third_party/blink/renderer/platform/scheduler/public/main_thread.h"
+ #include "third_party/blink/renderer/platform/scheduler/public/main_thread_scheduler.h"
++#include "third_party/blink/renderer/platform/sylphie_fingerprint.h"
+ #include "third_party/blink/renderer/platform/wtf/cross_thread_functional.h"
+ #include "third_party/blink/renderer/platform/wtf/text/unicode_string.h"
+ #include "third_party/blink/renderer/platform/wtf/wtf.h"
+@@ -105,6 +106,15 @@ TimeZoneController::~TimeZoneController() = default;
+ 
+ // static
+ void TimeZoneController::Init() {
++  // Before any page runs; OnTimeZoneChange() keeps it from being replaced.
++  if (const String chosen = SylphieTimeZone(); !chosen.empty()) {
++    std::unique_ptr<icu::TimeZone> timezone(icu::TimeZone::createTimeZone(
++        icu::UnicodeString(chosen.Ascii().data(), -1, US_INV)));
++    if (timezone && *timezone != icu::TimeZone::getUnknown()) {
++      icu::TimeZone::adoptDefault(timezone.release());
++    }
++  }
++
+   if (base::CommandLine::ForCurrentProcess()->HasSwitch(
+           blink::switches::kTopChromeWebUI) &&
+       base::FeatureList::IsEnabled(features::kWebUIBypassMojoConnections)) {
+@@ -248,8 +258,10 @@ bool TimeZoneController::SetIcuTimeZoneAndNotifyV8(const String& timezone_id) {
+   return true;
+ }
+ 
+-void TimeZoneController::OnTimeZoneChange(const String& timezone_id) {
++void TimeZoneController::OnTimeZoneChange(const String& system_timezone_id) {
+   DCHECK(IsMainThread());
++  const String chosen = SylphieTimeZone();
++  const String& timezone_id = chosen.empty() ? system_timezone_id : chosen;
+ 
+   base::AutoLock locker(instance().lock_);
+ 
+--- a/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
++++ b/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
+@@ -129,6 +129,7 @@
+ #include "third_party/blink/renderer/platform/instrumentation/tracing/trace_event.h"
+ #include "third_party/blink/renderer/platform/instrumentation/use_counter.h"
+ #include "third_party/blink/renderer/platform/runtime_enabled_features.h"
++#include "third_party/blink/renderer/platform/sylphie_fingerprint.h"
+ #include "third_party/blink/renderer/platform/text/layout_locale.h"
+ #include "third_party/blink/renderer/platform/text/text_direction.h"
+ #include "third_party/blink/renderer/platform/text/text_run.h"
+@@ -1521,7 +1522,7 @@ ImageData* BaseRenderingContext2D::getImageDataInternal(
+       DCHECK(!bounds.intersect(SkIRect::MakeXYWH(sx, sy, sw, sh)));
+     }
+     if (read_pixels_successful && RuntimeEnabledFeatures::FingerprintingCanvasImageDataNoiseEnabled()) {
+-      StaticBitmapImage::ShuffleSubchannelColorData(image_data_pixmap.addr(), image_data_pixmap.info());
++      SylphieAddCanvasNoise(image_data_pixmap, sx, sy);
+     }
+   }
+ 
+--- a/third_party/blink/renderer/platform/BUILD.gn
++++ b/third_party/blink/renderer/platform/BUILD.gn
+@@ -1540,6 +1540,8 @@ component("platform") {
+     "storage/blink_storage_key_mojom_traits.cc",
+     "supplementable.cc",
+     "supplementable.h",
++    "sylphie_fingerprint.cc",
++    "sylphie_fingerprint.h",
+     "text/bidi_paragraph.cc",
+     "text/bidi_paragraph.h",
+     "text/capitalize.cc",
+--- a/third_party/blink/renderer/platform/fonts/font_cache.cc
++++ b/third_party/blink/renderer/platform/fonts/font_cache.cc
+@@ -67,6 +67,7 @@
+ #include "third_party/blink/renderer/platform/json/json_parser.h"
+ #include "third_party/blink/renderer/platform/json/json_values.h"
+ #include "third_party/blink/renderer/platform/runtime_enabled_features.h"
++#include "third_party/blink/renderer/platform/sylphie_fingerprint.h"
+ #include "third_party/blink/renderer/platform/wtf/text/atomic_string_hash.h"
+ #include "third_party/blink/renderer/platform/wtf/text/code_point_iterator.h"
+ #include "third_party/blink/renderer/platform/wtf/text/string_hash.h"
+@@ -166,6 +167,11 @@ const FontPlatformData* FontCache::GetFontPlatformData(
+   }
+ #endif
+ 
++  if (creation_params.CreationType() == FontFaceCreationType::kFamily &&
++      SylphieHidesFont(creation_params.Family())) {
++    return nullptr;
++  }
++
+   return font_platform_data_cache_.GetOrCreateFontPlatformData(
+       this, font_description, creation_params, alternate_font_name);
+ }
+--- a/third_party/blink/renderer/platform/graphics/image_data_buffer.cc
++++ b/third_party/blink/renderer/platform/graphics/image_data_buffer.cc
+@@ -38,8 +38,10 @@
+ #include "base/types/optional_util.h"
+ #include "third_party/blink/renderer/platform/image-encoders/image_encoder_utils.h"
+ #include "third_party/blink/renderer/platform/runtime_enabled_features.h"
++#include "third_party/blink/renderer/platform/sylphie_fingerprint.h"
+ #include "third_party/blink/renderer/platform/wtf/text/base64.h"
+ #include "third_party/blink/renderer/platform/wtf/text/strcat.h"
++#include "third_party/skia/include/core/SkBitmap.h"
+ #include "third_party/skia/include/core/SkData.h"
+ #include "third_party/skia/include/core/SkImage.h"
+ #include "third_party/skia/include/core/SkSurface.h"
+@@ -160,10 +162,16 @@ bool ImageDataBuffer::EncodeImage(const ImageEncodingMimeType mime_type,
+ String ImageDataBuffer::ToDataURL(const ImageEncodingMimeType mime_type,
+                                   const double& quality) const {
+   DCHECK(is_valid_);
++  SkPixmap pixmap = pixmap_;
++  SkBitmap noisy;
++  if (RuntimeEnabledFeatures::FingerprintingCanvasImageDataNoiseEnabled() &&
++      SylphieCopyWithCanvasNoise(pixmap_, &noisy)) {
++    pixmap = noisy.pixmap();
++  }
+   Vector<unsigned char> result;
+   std::optional<skhdr::Metadata> hdr_metadata =
+       ImageEncoderUtils::ToSkHdrMetadata(hdr_metadata_);
+-  if (!ImageEncoder::Encode(&result, pixmap_, base::OptionalToPtr(hdr_metadata),
++  if (!ImageEncoder::Encode(&result, pixmap, base::OptionalToPtr(hdr_metadata),
+                             mime_type, quality)) {
+     return "data:,";
+   }
+--- a/third_party/blink/renderer/platform/image-encoders/image_encoder.cc
++++ b/third_party/blink/renderer/platform/image-encoders/image_encoder.cc
+@@ -13,8 +13,6 @@
+ #include <stdio.h>  // Needed by jpeglib.h
+ 
+ #include "jpeglib.h"  // for JPEG_MAX_DIMENSION
+-#include "third_party/blink/renderer/platform/graphics/static_bitmap_image.h"
+-#include "third_party/blink/renderer/platform/runtime_enabled_features.h"
+ #include "third_party/libwebp/src/src/webp/encode.h"  // for WEBP_MAX_DIMENSION
+ 
+ namespace blink {
+@@ -54,10 +52,6 @@ bool ImageEncoder::Encode(Vector<unsigned char>* dst,
+                           const skhdr::Metadata* hdr_metadata,
+                           ImageEncodingMimeType mime_type,
+                           double quality) {
+-  if (RuntimeEnabledFeatures::FingerprintingCanvasImageDataNoiseEnabled()) {
+-    // shuffle subchannel color data within the pixmap
+-    StaticBitmapImage::ShuffleSubchannelColorData(src.writable_addr(), src.info());
+-  }
+   switch (mime_type) {
+     case kMimeTypeJpeg: {
+       SkJpegEncoder::Options options;
+--- /dev/null
++++ b/third_party/blink/renderer/platform/sylphie_fingerprint.cc
+@@ -0,0 +1,157 @@
++// Copyright 2026 The Sylphie Browser Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "third_party/blink/renderer/platform/sylphie_fingerprint.h"
++
++#include <optional>
++#include <string>
++
++#include "base/command_line.h"
++#include "base/compiler_specific.h"
++#include "base/containers/span.h"
++#include "base/rand_util.h"
++#include "base/strings/string_number_conversions.h"
++#include "components/ungoogled/ungoogled_switches.h"
++#include "third_party/skia/include/core/SkBitmap.h"
++#include "third_party/skia/include/core/SkPixmap.h"
++
++namespace blink {
++
++namespace {
++
++// Beginning of the names of the fonts that come with Windows, in lower case and
++// without spaces.
++constexpr std::string_view kWindowsFonts[] = {
++    "arial",      "bahnschrift", "calibri",    "cambria",    "candara",
++    "comicsans",  "consolas",    "constantia", "corbel",     "courier",
++    "ebrima",     "fixedsys",    "franklingothic", "gabriola", "gadugi",
++    "georgia",    "helvetica",   "holomdl2",   "impact",     "inkfree",
++    "javanese",   "leelawadee",  "lucida",     "malgun",     "marlett",
++    "microsoft",  "mingliu",     "mongolian",  "msgothic",   "msmincho",
++    "mspgothic",  "mspmincho",   "mssans",     "msserif",    "msuigothic",
++    "mvboli",     "myanmar",     "nirmala",    "nsimsun",    "palatino",
++    "pmingliu",   "sansserif",   "segoe",      "simsun",     "sitka",
++    "sylfaen",    "symbol",      "system",     "tahoma",     "terminal",
++    "times",      "trebuchet",   "verdana",    "webdings",   "wingdings",
++    "yugothic",   "yumincho",
++};
++
++std::optional<uint64_t> ProfileSeed() {
++  static const std::optional<uint64_t> seed = []() -> std::optional<uint64_t> {
++    uint64_t value = 0;
++    if (!base::StringToUint64(
++            base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
++                switches::kFingerprint),
++            &value)) {
++      return std::nullopt;
++    }
++    return value;
++  }();
++  return seed;
++}
++
++// Finalizer of SplitMix64: spreads every input bit over the whole result.
++constexpr uint64_t Mix(uint64_t value) {
++  value += 0x9E3779B97F4A7C15u;
++  value = (value ^ (value >> 30)) * 0xBF58476D1CE4E5B9u;
++  value = (value ^ (value >> 27)) * 0x94D049BB133111EBu;
++  return value ^ (value >> 31);
++}
++
++uint64_t SeedFor(std::string_view purpose) {
++  static const uint64_t fallback = base::RandUint64();
++  uint64_t hash = Mix(ProfileSeed().value_or(fallback));
++  for (char c : purpose) {
++    hash = Mix(hash ^ static_cast<unsigned char>(c));
++  }
++  return hash;
++}
++
++double ToFraction(uint64_t value) {
++  return static_cast<double>(value >> 11) / 9007199254740992.0;  // 2^53
++}
++
++}  // namespace
++
++double SylphieFraction(std::string_view purpose) {
++  return ToFraction(SeedFor(purpose));
++}
++
++void SylphieAddCanvasNoise(const SkPixmap& pixmap, int left, int top) {
++  const bool is_supported = pixmap.colorType() == kRGBA_8888_SkColorType ||
++                            pixmap.colorType() == kBGRA_8888_SkColorType;
++  if (!is_supported || !pixmap.addr() || pixmap.width() < 2) {
++    return;
++  }
++  constexpr uint32_t kOpaque = 0xFF000000u;
++  constexpr uint32_t kLowestBits = 0x00010101u;
++  const uint64_t seed = SeedFor("canvas");
++  for (int y = 0; y < pixmap.height(); ++y) {
++    // SAFETY: Skia guarantees width() pixels of 4 bytes in every row.
++    auto row = UNSAFE_BUFFERS(base::span<uint32_t>(
++        pixmap.writable_addr32(0, y), static_cast<size_t>(pixmap.width())));
++    uint32_t previous = row[0];
++    for (size_t x = 1; x < row.size(); ++x) {
++      const uint32_t original = row[x];
++      // Edges are found without the lowest bits, so doing this twice (for
++      // example, after putImageData()) changes nothing else.
++      if (((original ^ previous) & ~kLowestBits) != 0 &&
++          (original & kOpaque) == kOpaque) {
++        const uint64_t position =
++            (static_cast<uint64_t>(static_cast<uint32_t>(left) + x) << 32) |
++            (static_cast<uint32_t>(top) + static_cast<uint32_t>(y));
++        const uint64_t noise = Mix(seed ^ Mix(position));
++        if ((noise & 7) == 0) {
++          // Red and blue get the same bit, so RGBA and BGRA agree.
++          const uint32_t red_blue = (noise >> 3) & 1;
++          const uint32_t green = (noise >> 4) & 1;
++          row[x] = (original & ~kLowestBits) | red_blue | (green << 8) |
++                   (red_blue << 16);
++        }
++      }
++      previous = original;
++    }
++  }
++}
++
++bool SylphieCopyWithCanvasNoise(const SkPixmap& source, SkBitmap* copy) {
++  if (!copy->tryAllocPixels(source.info()) ||
++      !source.readPixels(copy->pixmap())) {
++    return false;
++  }
++  SylphieAddCanvasNoise(copy->pixmap());
++  return true;
++}
++
++bool SylphieHidesFont(const AtomicString& family) {
++  if (!ProfileSeed() || family.empty()) {
++    return false;
++  }
++  // "Open Sans", "OpenSans-Bold" and "open sans" must get the same answer.
++  std::string name;
++  for (char c : family.Utf8()) {
++    if (static_cast<unsigned char>(c) >= 0x80) {
++      return false;  // Local name of a font; may be one that Windows needs.
++    }
++    if (c >= 'A' && c <= 'Z') {
++      name.push_back(static_cast<char>(c - 'A' + 'a'));
++    } else if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
++      name.push_back(c);
++    }
++  }
++  for (std::string_view windows_font : kWindowsFonts) {
++    if (name.starts_with(windows_font)) {
++      return false;
++    }
++  }
++  return SylphieFraction("font:" + name.substr(0, 4)) < 0.5;
++}
++
++String SylphieTimeZone() {
++  return String::FromUtf8(
++      base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
++          switches::kFingerprintTimeZone));
++}
++
++}  // namespace blink
+--- /dev/null
++++ b/third_party/blink/renderer/platform/sylphie_fingerprint.h
+@@ -0,0 +1,49 @@
++// Copyright 2026 The Sylphie Browser Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// Values that identify a browser profile to web sites. --fingerprint=<number>
++// makes them stable: the same number always gives the same values.
++
++#ifndef THIRD_PARTY_BLINK_RENDERER_PLATFORM_SYLPHIE_FINGERPRINT_H_
++#define THIRD_PARTY_BLINK_RENDERER_PLATFORM_SYLPHIE_FINGERPRINT_H_
++
++#include <stdint.h>
++
++#include <string_view>
++
++#include "third_party/blink/renderer/platform/platform_export.h"
++#include "third_party/blink/renderer/platform/wtf/text/atomic_string.h"
++#include "third_party/blink/renderer/platform/wtf/text/wtf_string.h"
++
++class SkBitmap;
++class SkPixmap;
++
++namespace blink {
++
++// A number in [0, 1) for `purpose`. Without --fingerprint it changes every time
++// the renderer process starts.
++PLATFORM_EXPORT double SylphieFraction(std::string_view purpose);
++
++// Changes the lowest color bit of some opaque pixels on the edges of a drawing.
++// The result depends only on the profile, the position and the color, so
++// reading the same canvas again gives the same answer. `left` and `top` are the
++// position of `pixmap` inside the canvas.
++PLATFORM_EXPORT void SylphieAddCanvasNoise(const SkPixmap& pixmap,
++                                           int left = 0,
++                                           int top = 0);
++
++// Same, on a copy, so the canvas shown on the page is never touched.
++PLATFORM_EXPORT bool SylphieCopyWithCanvasNoise(const SkPixmap& source,
++                                                SkBitmap* copy);
++
++// True if this profile must act as if `family` was not installed. Fonts that
++// come with Windows are never hidden. Always false without --fingerprint.
++PLATFORM_EXPORT bool SylphieHidesFont(const AtomicString& family);
++
++// Time zone from --fingerprint-timezone, or an empty string.
++PLATFORM_EXPORT String SylphieTimeZone();
++
++}  // namespace blink
++
++#endif  // THIRD_PARTY_BLINK_RENDERER_PLATFORM_SYLPHIE_FINGERPRINT_H_

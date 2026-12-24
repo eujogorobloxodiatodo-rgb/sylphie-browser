@@ -34,6 +34,8 @@ sys.path.pop(0)
 _ROOT_DIR = Path(__file__).resolve().parent
 _PATCH_BIN_RELPATH = Path('third_party/git/usr/bin/patch.exe')
 _BUILD_TIMEOUT_EXIT_CODE = 124
+_CI_TIMEOUT = 4.5 * 60 * 60
+_SYLPHIE_PATCHES = _ROOT_DIR / 'patches' / 'sylphie'
 
 
 class _BuildTimeout(Exception):
@@ -102,6 +104,17 @@ def _run_build_process_timeout(*args, timeout):
             except:
                 proc.kill()
             raise _BuildTimeout
+
+
+def _sylphie_targets():
+    """
+    Returns ninja targets for the C++ files changed by patches/sylphie. Building them
+    first shows a mistake in the first hours instead of the next day.
+    """
+    sources = set()
+    for patch in sorted(_SYLPHIE_PATCHES.glob('*.patch')):
+        sources.update(re.findall(r'^\+\+\+ b/(\S+\.cc)$', patch.read_text(encoding=ENCODING), re.MULTILINE))
+    return ['../../{}^'.format(source) for source in sorted(sources)]
 
 
 def _make_tmp_paths():
@@ -365,13 +378,16 @@ def main():
         ninja_commandline.append(args.thread_count)
     ninja_commandline.append('-C')
     ninja_commandline.append('out\\Default')
+    first_commandline = ninja_commandline + _sylphie_targets()
     ninja_commandline.append('chrome')
     ninja_commandline.append('chromedriver')
     ninja_commandline.append('mini_installer')
 
     # Run ninja
     if args.ci:
-        _run_build_process_timeout(*ninja_commandline, timeout=4.5*60*60)
+        deadline = time.monotonic() + _CI_TIMEOUT
+        _run_build_process_timeout(*first_commandline, timeout=_CI_TIMEOUT)
+        _run_build_process_timeout(*ninja_commandline, timeout=max(1, deadline - time.monotonic()))
         # package
         os.chdir(_ROOT_DIR)
         subprocess.run([sys.executable, 'package.py', '--cpu-arch', '32bit' if args.x86 else 'arm' if args.arm else '64bit'], check=True)

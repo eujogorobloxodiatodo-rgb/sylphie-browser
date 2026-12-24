@@ -6,9 +6,21 @@ Navegador para Windows baseado no [ungoogled-chromium](https://github.com/ungoog
 
 - [x] Nome, ícone e pasta de perfis próprios
 - [ ] Primeira compilação no GitHub
-- [ ] Proteção de canvas
-- [ ] Proteção de fontes
-- [ ] Proteção de placa de vídeo (WebGL)
+- [ ] Canvas, medidas de texto, fontes e fuso estáveis por perfil (`patches/sylphie/`): escrito, falta compilar e testar
+
+## Opções de identidade
+
+Um perfil que usa sempre o mesmo número mostra sempre os mesmos valores aos sites.
+
+| Opção | Efeito |
+|---|---|
+| `--fingerprint=<número>` | Fixa o ruído de canvas, as medidas de texto e as fontes escondidas. As fontes do Windows nunca são escondidas |
+| `--fingerprint-timezone=America/Maceio` | Fuso horário visto pelos sites |
+| `--fingerprinting-canvas-image-data-noise` | Liga o ruído de canvas |
+| `--fingerprinting-canvas-measuretext-noise`, `--fingerprinting-client-rects-noise` | Ligam o ruído das medidas |
+| `--enable-features=SpoofWebGLInfo:vendor/...` | Nome da placa de vídeo no WebGL |
+
+O WebGPU, o `readPixels` do WebGL, o áudio, o número de núcleos e a memória continuam sendo os do PC.
 
 ## Compilar no GitHub
 
