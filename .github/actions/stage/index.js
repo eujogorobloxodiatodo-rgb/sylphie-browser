@@ -11,6 +11,7 @@ async function run() {
     })
     const finished = core.getBooleanInput('finished', {required: true});
     const from_artifact = core.getBooleanInput('from_artifact', {required: true});
+    const from_run = core.getInput('from_run', {required: false});
     const x86 = core.getBooleanInput('x86', {required: false})
     const arm = core.getBooleanInput('arm', {required: false})
     console.log(`finished: ${finished}, artifact: ${from_artifact}`);
@@ -22,9 +23,9 @@ async function run() {
     const artifact = new DefaultArtifactClient();
     const artifactName = x86 ? 'build-artifact-x86' : (arm ? 'build-artifact-arm' : 'build-artifact');
 
-    if (from_artifact) {
+    if (from_artifact || from_run) {
         await exec.exec(process.execPath, [`${import.meta.dirname}\\download.js`, artifactName,
-            'C:\\ungoogled-chromium-windows\\build']);
+            'C:\\ungoogled-chromium-windows\\build', ...(from_run ? [from_run] : [])]);
         await exec.exec('7z', ['x', 'C:\\ungoogled-chromium-windows\\build\\artifacts.zip',
             '-oC:\\ungoogled-chromium-windows\\build', '-y']);
         await io.rmRF('C:\\ungoogled-chromium-windows\\build\\artifacts.zip');

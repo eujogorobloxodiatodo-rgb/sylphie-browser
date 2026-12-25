@@ -1,0 +1,369 @@
+# Makes each profile look like an ordinary computer instead of a disguised one.
+#
+# --fingerprint-brand=<name>             name in the client hints, such as "Google Chrome"
+# --fingerprint-cores=<n>                navigator.hardwareConcurrency
+# --fingerprint-memory=<GB>              navigator.deviceMemory and the Device-Memory header
+# --fingerprint-gpu-architecture=<name>  WebGPU family of the card shown by WebGL
+# --fingerprint-stock-fonts              only the fonts that come with Windows exist
+# --text-contrast=<n> --text-gamma=<n>   ClearType tuning; changes canvas text like in a real PC
+# --fingerprint-webgl-noise              optional noise in readPixels()
+# --fingerprint-audio-noise              optional noise in DynamicsCompressorNode
+#
+# Applied after fingerprint-per-profile.patch.
+
+--- a/components/embedder_support/user_agent_utils.cc
++++ b/components/embedder_support/user_agent_utils.cc
+@@ -162,6 +162,13 @@
+ #if !BUILDFLAG(CHROMIUM_BRANDING)
+   brand = version_info::GetProductName();
+ #endif
++  // Sylphie Browser: name in the client hints, such as "Google Chrome".
++  if (std::string name =
++          base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
++              "fingerprint-brand");
++      !name.empty()) {
++    brand = name;
++  }
+ 
+   std::string brand_version =
+       output_version_type == blink::UserAgentBrandVersionType::kFullVersion
+--- a/content/browser/renderer_host/render_process_host_impl.cc
++++ b/content/browser/renderer_host/render_process_host_impl.cc
+@@ -4002,6 +4002,12 @@
+       switches::kFileUrlPathAlias,
+       switches::kFingerprint,
+       switches::kFingerprintTimeZone,
++      "fingerprint-audio-noise",
++      "fingerprint-cores",
++      "fingerprint-gpu-architecture",
++      "fingerprint-memory",
++      "fingerprint-stock-fonts",
++      "fingerprint-webgl-noise",
+       switches::kFingerprintingClientRectsNoise,
+       switches::kForceDeviceScaleFactor,
+       switches::kForceDisplayColorProfile,
+--- a/third_party/blink/common/device_memory/approximated_device_memory.cc
++++ b/third_party/blink/common/device_memory/approximated_device_memory.cc
+@@ -6,7 +6,9 @@
+ 
+ #include "base/byte_size.h"
+ #include "base/check_op.h"
++#include "base/command_line.h"
+ #include "base/feature_list.h"
++#include "base/strings/string_number_conversions.h"
+ #include "base/system/sys_info.h"
+ #include "third_party/blink/public/common/features.h"
+ 
+@@ -22,6 +24,15 @@
+     return;
+   DCHECK_EQ(0, physical_memory_mb_);
+   physical_memory_mb_ = ::base::SysInfo::AmountOfTotalPhysicalMemory().InMiB();
++  // Sylphie Browser: memory in GB chosen for this profile.
++  if (int chosen_gb = 0;
++      base::StringToInt(
++          base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
++              "fingerprint-memory"),
++          &chosen_gb) &&
++      chosen_gb > 0 && chosen_gb <= 1024) {
++    physical_memory_mb_ = int64_t{chosen_gb} * 1024;
++  }
+   CalculateAndSetApproximatedDeviceMemory();
+ }
+ 
+--- a/third_party/blink/renderer/core/frame/navigator_concurrent_hardware.cc
++++ b/third_party/blink/renderer/core/frame/navigator_concurrent_hardware.cc
+@@ -4,11 +4,26 @@
+ 
+ #include "third_party/blink/renderer/core/frame/navigator_concurrent_hardware.h"
+ 
++#include "base/command_line.h"
++#include "base/strings/string_number_conversions.h"
+ #include "base/system/sys_info.h"
+ 
+ namespace blink {
+ 
+ unsigned NavigatorConcurrentHardware::hardwareConcurrency() const {
++  // Sylphie Browser: number of cores chosen for this profile.
++  static const unsigned chosen = [] {
++    unsigned value = 0;
++    return base::StringToUint(
++               base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
++                   "fingerprint-cores"),
++               &value)
++               ? value
++               : 0u;
++  }();
++  if (chosen > 0) {
++    return chosen;
++  }
+   return static_cast<unsigned>(base::SysInfo::NumberOfProcessors());
+ }
+ 
+--- a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
++++ b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
+@@ -161,6 +161,7 @@
+ #include "third_party/blink/renderer/platform/runtime_enabled_features.h"
+ #include "third_party/blink/renderer/platform/scheduler/public/post_cross_thread_task.h"
+ #include "third_party/blink/renderer/platform/scheduler/public/thread_scheduler.h"
++#include "third_party/blink/renderer/platform/sylphie_fingerprint.h"
+ #include "third_party/blink/renderer/platform/wtf/cross_thread_functional.h"
+ #include "third_party/blink/renderer/platform/wtf/functional.h"
+ #include "third_party/blink/renderer/platform/wtf/text/format.h"
+@@ -5504,6 +5505,16 @@
+     }
+     ContextGL()->ReadPixels(x, y, width, height, format, type, data);
+   }
++
++  if (format == GL_RGBA && type == GL_UNSIGNED_BYTE && SylphieWebGLNoise()) {
++    const WebGLImageConversion::PixelStoreParams params =
++        GetPackPixelStoreParams();
++    if (params.row_length == 0 && params.skip_pixels == 0 &&
++        params.skip_rows == 0) {
++      SylphieAddReadPixelsNoise(data, width, height, params.alignment, x, y,
++                                GetDrawingBuffer()->Size().height());
++    }
++  }
+ }
+ 
+ void WebGLRenderingContextBase::RenderbufferStorageImpl(
+--- a/third_party/blink/renderer/modules/webgpu/gpu_adapter.cc
++++ b/third_party/blink/renderer/modules/webgpu/gpu_adapter.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "third_party/blink/renderer/modules/webgpu/gpu_adapter.h"
+ 
++#include "base/command_line.h"
+ #include "services/metrics/public/cpp/ukm_builders.h"
+ #include "third_party/blink/renderer/bindings/core/v8/script_promise_resolver.h"
+ #include "third_party/blink/renderer/bindings/core/v8/v8_object_builder.h"
+@@ -97,6 +98,13 @@
+ 
+   vendor_ = String::FromUtf8(info.vendor);
+   architecture_ = String::FromUtf8(info.architecture);
++  // Sylphie Browser: family of the graphics card shown by WebGL.
++  if (std::string chosen =
++          base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
++              "fingerprint-gpu-architecture");
++      !chosen.empty() && adapter_type_ != wgpu::AdapterType::CPU) {
++    architecture_ = String::FromUtf8(chosen);
++  }
+   if (info.deviceID <= 0xffff) {
+     device_ = Format("0x{:04x}", info.deviceID);
+   } else {
+--- a/third_party/blink/renderer/platform/audio/dynamics_compressor.cc
++++ b/third_party/blink/renderer/platform/audio/dynamics_compressor.cc
+@@ -38,6 +38,7 @@
+ #include "third_party/blink/renderer/platform/audio/audio_bus.h"
+ #include "third_party/blink/renderer/platform/audio/audio_utilities.h"
+ #include "third_party/blink/renderer/platform/audio/denormal_disabler.h"
++#include "third_party/blink/renderer/platform/sylphie_fingerprint.h"
+ #include "third_party/blink/renderer/platform/wtf/math_extras.h"
+ #include "third_party/fdlibm/ieee754.h"
+ 
+@@ -331,7 +332,8 @@
+           sin(static_cast<double>(kPiOverTwoFloat * compressor_gain)));
+ 
+       // Calculate total gain using the linear post-gain.
+-      const float total_gain = linear_post_gain * post_warp_compressor_gain;
++      const float total_gain =
++          linear_post_gain * post_warp_compressor_gain * SylphieAudioGain();
+ 
+       // Calculate metering.
+       const float db_real_gain =
+--- a/third_party/blink/renderer/platform/sylphie_fingerprint.cc
++++ b/third_party/blink/renderer/platform/sylphie_fingerprint.cc
+@@ -14,6 +14,7 @@
+ #include "base/strings/string_number_conversions.h"
+ #include "components/ungoogled/ungoogled_switches.h"
+ #include "third_party/skia/include/core/SkBitmap.h"
++#include "third_party/skia/include/core/SkImageInfo.h"
+ #include "third_party/skia/include/core/SkPixmap.h"
+ 
+ namespace blink {
+@@ -37,6 +38,60 @@
+     "yugothic",   "yumincho",
+ };
+ 
++// Every family of a Windows 11 without other programs, written the same way.
++constexpr std::string_view kStockFamilies[] = {
++    "arial", "arialblack", "bahnschrift", "calibri", "cambria", "cambriamath",
++    "candara", "comicsansms", "consolas", "constantia", "corbel", "courier",
++    "couriernew", "ebrima", "fixedsys", "franklingothic", "gabriola", "gadugi",
++    "georgia", "helvetica", "holomdl2assets", "impact", "inkfree",
++    "javanesetext", "leelawadeeui", "lucidaconsole", "lucidasansunicode",
++    "malgungothic", "marlett", "microsofthimalaya", "microsoftjhenghei",
++    "microsoftjhengheiui", "microsoftnewtailue", "microsoftphagspa",
++    "microsoftsansserif", "microsofttaile", "microsoftyahei",
++    "microsoftyaheiui", "microsoftyibaiti", "mingliuextb", "mingliuhkscsextb",
++    "mongolianbaiti", "msgothic", "msmincho", "mspgothic", "mssansserif",
++    "msserif", "msuigothic", "mvboli", "myanmartext", "nirmalatext",
++    "nirmalaui", "nsimsun", "palatinolinotype", "pmingliuextb",
++    "segoefluenticons", "segoemdl2assets", "segoeprint", "segoescript",
++    "segoeui", "segoeuiemoji", "segoeuihistoric", "segoeuisymbol",
++    "segoeuivariable", "segoeuivariabledisplay", "segoeuivariablesmall",
++    "segoeuivariabletext", "simsun", "simsunextb", "simsunextg", "sitka",
++    "sitkabanner", "sitkadisplay", "sitkaheading", "sitkasmall",
++    "sitkasubheading", "sitkatext", "smallfonts", "sylfaen", "symbol", "system",
++    "tahoma", "terminal", "times", "timesnewroman", "trebuchetms", "verdana",
++    "webdings", "wingdings", "yugothic", "yugothicui", "yumincho",
++};
++
++// What may come after the family in the full name of a font.
++constexpr std::string_view kStockStyles[] = {
++    "", "black", "blackitalic", "bold", "boldcondensed", "boldcondenseditalic",
++    "boldital", "bolditalic", "boldsemicondensed", "boldsemilight", "condensed",
++    "demibold", "italic", "light", "lightcondensed", "lightitalic",
++    "lightsemicondensed", "medium", "regular", "regularcondensed", "semibold",
++    "semiboldcondensed", "semibolditalic", "semiboldsemicondensed",
++    "semicondensed", "semilight", "semilightcondensed", "semilightitalic",
++    "semilightsemicondensed",
++};
++
++bool IsStockFont(std::string_view name) {
++  for (std::string_view family : kStockFamilies) {
++    if (!name.starts_with(family)) {
++      continue;
++    }
++    const std::string_view style = name.substr(family.size());
++    for (std::string_view stock_style : kStockStyles) {
++      if (style == stock_style) {
++        return true;
++      }
++    }
++  }
++  return false;
++}
++
++bool HasSwitch(const char* name) {
++  return base::CommandLine::ForCurrentProcess()->HasSwitch(name);
++}
++
+ std::optional<uint64_t> ProfileSeed() {
+   static const std::optional<uint64_t> seed = []() -> std::optional<uint64_t> {
+     uint64_t value = 0;
+@@ -124,6 +179,45 @@
+   return true;
+ }
+ 
++bool SylphieWebGLNoise() {
++  static const bool enabled = HasSwitch("fingerprint-webgl-noise");
++  return enabled;
++}
++
++void SylphieAddReadPixelsNoise(uint8_t* data,
++                               int width,
++                               int height,
++                               int row_alignment,
++                               int left,
++                               int bottom,
++                               int canvas_height) {
++  // Skia reads whole pixels, so they must be aligned to 4 bytes.
++  if (!data || width < 2 || height < 1 || row_alignment < 1 ||
++      reinterpret_cast<uintptr_t>(data) % 4 != 0) {
++    return;
++  }
++  const size_t alignment = static_cast<size_t>(row_alignment);
++  const size_t row_bytes =
++      (static_cast<size_t>(width) * 4 + alignment - 1) / alignment * alignment;
++  const SkImageInfo row_info = SkImageInfo::Make(
++      width, 1, kRGBA_8888_SkColorType, kUnpremul_SkAlphaType);
++  for (int row = 0; row < height; ++row) {
++    // SAFETY: readPixels() already checked that all the rows fit in `data`.
++    uint8_t* row_data =
++        UNSAFE_BUFFERS(data + static_cast<size_t>(row) * row_bytes);
++    SylphieAddCanvasNoise(SkPixmap(row_info, row_data, row_bytes), left,
++                          canvas_height - 1 - (bottom + row));
++  }
++}
++
++float SylphieAudioGain() {
++  static const float gain =
++      HasSwitch("fingerprint-audio-noise")
++          ? static_cast<float>(1.0 + (SylphieFraction("audio") - 0.5) * 2e-5)
++          : 1.0f;
++  return gain;
++}
++
+ bool SylphieHidesFont(const AtomicString& family) {
+   if (!ProfileSeed() || family.empty()) {
+     return false;
+@@ -140,6 +234,10 @@
+       name.push_back(c);
+     }
+   }
++  static const bool only_stock = HasSwitch("fingerprint-stock-fonts");
++  if (only_stock) {
++    return !name.empty() && !IsStockFont(name);
++  }
+   for (std::string_view windows_font : kWindowsFonts) {
+     if (name.starts_with(windows_font)) {
+       return false;
+--- a/third_party/blink/renderer/platform/sylphie_fingerprint.h
++++ b/third_party/blink/renderer/platform/sylphie_fingerprint.h
+@@ -37,8 +37,25 @@
+ PLATFORM_EXPORT bool SylphieCopyWithCanvasNoise(const SkPixmap& source,
+                                                 SkBitmap* copy);
+ 
++// True with --fingerprint-webgl-noise.
++PLATFORM_EXPORT bool SylphieWebGLNoise();
++
++// Canvas noise for `width` x `height` RGBA bytes read by readPixels(), which
++// starts at the bottom row. Gives the same bytes as toDataURL() on the canvas.
++PLATFORM_EXPORT void SylphieAddReadPixelsNoise(uint8_t* data,
++                                               int width,
++                                               int height,
++                                               int row_alignment,
++                                               int left,
++                                               int bottom,
++                                               int canvas_height);
++
++// Factor very close to 1, or exactly 1 without --fingerprint-audio-noise.
++PLATFORM_EXPORT float SylphieAudioGain();
++
+ // True if this profile must act as if `family` was not installed. Fonts that
+-// come with Windows are never hidden. Always false without --fingerprint.
++// come with Windows are never hidden. Always false without --fingerprint. With
++// --fingerprint-stock-fonts every other font is hidden.
+ PLATFORM_EXPORT bool SylphieHidesFont(const AtomicString& family);
+ 
+ // Time zone from --fingerprint-timezone, or an empty string.
+--- a/ui/gfx/font_render_params_win.cc
++++ b/ui/gfx/font_render_params_win.cc
+@@ -10,6 +10,7 @@
+ #include <optional>
+ 
+ #include "base/callback_list.h"
++#include "base/command_line.h"
+ #include "base/feature_list.h"
+ #include "base/features.h"
+ #include "base/files/file_path.h"
+@@ -17,6 +18,7 @@
+ #include "base/functional/callback_helpers.h"
+ #include "base/memory/singleton.h"
+ #include "base/notimplemented.h"
++#include "base/strings/string_number_conversions.h"
+ #include "base/win/registry.h"
+ #include "skia/ext/legacy_display_globals.h"
+ #include "ui/base/ui_base_features.h"
+@@ -103,6 +105,21 @@
+       params_->text_gamma = SK_GAMMA_EXPONENT;
+     }
+ 
++    // Sylphie Browser: --text-contrast and --text-gamma win over the ClearType
++    // settings of this computer.
++    const base::CommandLine* command_line =
++        base::CommandLine::ForCurrentProcess();
++    double chosen = 0;
++    if (base::StringToDouble(
++            command_line->GetSwitchValueASCII("text-contrast"), &chosen)) {
++      params_->text_contrast =
++          FontUtilWin::ClampContrast(static_cast<float>(chosen));
++    }
++    if (base::StringToDouble(command_line->GetSwitchValueASCII("text-gamma"),
++                             &chosen)) {
++      params_->text_gamma = FontUtilWin::ClampGamma(static_cast<float>(chosen));
++    }
++
+     skia::LegacyDisplayGlobals::SetCachedParams(
+         FontRenderParams::SubpixelRenderingToSkiaPixelGeometry(
+             params_->subpixel_rendering),

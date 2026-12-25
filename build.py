@@ -106,6 +106,36 @@ def _run_build_process_timeout(*args, timeout):
             raise _BuildTimeout
 
 
+def _sylphie_series():
+    """Returns the Sylphie patches in patches/series, in order"""
+    lines = (_ROOT_DIR / 'patches' / 'series').read_text(encoding=ENCODING).splitlines()
+    return [line.strip() for line in lines if line.strip().startswith('sylphie/')]
+
+
+def _update_sylphie_patches(source_tree):
+    """
+    Applies the Sylphie patches that a source tree from an earlier build does not have
+    yet, so a small change does not need a whole new build. ninja then compiles only
+    what changed.
+    """
+    record = source_tree / '.sylphie-patches'
+    if record.exists():
+        applied = record.read_text(encoding=ENCODING).splitlines()
+    elif (source_tree / 'third_party/blink/renderer/platform/sylphie_fingerprint.cc').exists():
+        applied = ['sylphie/fingerprint-per-profile.patch']  # Trees older than the record
+    else:
+        applied = []
+    series = _sylphie_series()
+    if applied != series[:len(applied)]:
+        raise RuntimeError('This source tree has other Sylphie patches: {}'.format(applied))
+    for name in series[len(applied):]:
+        patches.apply_patches([_ROOT_DIR / 'patches' / name],
+                              source_tree,
+                              patch_bin_path=(source_tree / _PATCH_BIN_RELPATH))
+        applied.append(name)
+        record.write_text('\n'.join(applied) + '\n', encoding=ENCODING)
+
+
 def _sylphie_targets():
     """
     Returns ninja targets for the C++ files changed by patches/sylphie. Building them
@@ -250,6 +280,8 @@ def main():
             patch_bin_path=(source_tree / _PATCH_BIN_RELPATH)
         )
 
+        (source_tree / '.sylphie-patches').write_text('\n'.join(_sylphie_series()) + '\n', encoding=ENCODING)
+
         # Apply the Sylphie Browser name and artwork
         get_logger().info('Applying branding...')
         apply_branding(source_tree)
@@ -262,6 +294,8 @@ def main():
             source_tree,
             None
         )
+
+    _update_sylphie_patches(source_tree)
 
     # Check if rust-toolchain folder has been populated
     HOST_CPU_IS_64BIT = sys.maxsize > 2**32

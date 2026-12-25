@@ -6,6 +6,7 @@ on:
       - '*'
 
 permissions:
+  actions: read
   contents: read
 
 concurrency:
@@ -15,3 +16,7 @@ concurrency:
 jobs:
   build:
     uses: ./.github/workflows/reusable-build.yml
+    with:
+      # Continues the second version (its unfinished build is kept until 2026-12-29).
+      # Leave it empty to build everything again.
+      from-run: '51547445216'

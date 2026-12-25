@@ -7,6 +7,14 @@ inputs:
   from_artifact:
     description: If a previous stage already uploaded build artifacts, the stage will resume building
     required: true
+  from_run:
+    description: Id of an earlier workflow run whose unfinished build this one continues
+    required: false
+    default: ''
+  token:
+    description: Token that can read the artifacts of the earlier run
+    required: false
+    default: ${{ github.token }}
   x86:
     description: Build x86 binary
     required: false

@@ -25,3 +25,4 @@ ungoogled-chromium/windows/windows-fix-python.patch
 ungoogled-chromium/windows/windows-fix-typescript-lib-dom.patch
 
 sylphie/fingerprint-per-profile.patch
+sylphie/ordinary-computer.patch
