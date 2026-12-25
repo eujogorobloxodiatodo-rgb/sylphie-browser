@@ -1,0 +1,535 @@
+# WebRTC and screen of an ordinary computer.
+#
+# --fingerprint-webrtc-ip=<address>        public address of the proxy, shown by WebRTC
+# --fingerprint-screen=<width>x<height>    screen in CSS pixels, with a 48 px taskbar
+#
+# WebRTC shows the same candidates as Chrome: an mDNS name and, when the page uses a STUN
+# server, the address given here. They are only text: WebRTC never receives them, no real
+# address takes part, and traffic outside of the proxy stays blocked.
+# The screen changes where the browser reports it, so JavaScript, CSS and new windows agree, and
+# windows cannot be larger than it.
+#
+# Applied after ordinary-computer.patch.
+
+--- a/content/browser/renderer_host/render_process_host_impl.cc
++++ b/content/browser/renderer_host/render_process_host_impl.cc
+@@ -4008,6 +4008,7 @@
+       "fingerprint-memory",
+       "fingerprint-stock-fonts",
+       "fingerprint-webgl-noise",
++      "fingerprint-webrtc-ip",
+       switches::kFingerprintingClientRectsNoise,
+       switches::kForceDeviceScaleFactor,
+       switches::kForceDisplayColorProfile,
+--- a/third_party/blink/renderer/modules/peerconnection/rtc_peer_connection.cc
++++ b/third_party/blink/renderer/modules/peerconnection/rtc_peer_connection.cc
+@@ -41,6 +41,7 @@
+ 
+ #include "base/check.h"
+ #include "base/check_op.h"
++#include "base/command_line.h"
+ #include "base/containers/to_vector.h"
+ #include "base/lazy_instance.h"
+ #include "base/location.h"
+@@ -48,11 +49,18 @@
+ #include "base/memory/scoped_refptr.h"
+ #include "base/metrics/histogram_functions.h"
+ #include "base/metrics/histogram_macros.h"
++#include "base/no_destructor.h"
+ #include "base/notreached.h"
+ #include "base/numerics/safe_conversions.h"
++#include "base/rand_util.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_split.h"
++#include "base/strings/string_util.h"
+ #include "base/task/single_thread_task_runner.h"
+ #include "base/task/thread_pool.h"
+ #include "base/time/time.h"
++#include "base/uuid.h"
+ #include "build/build_config.h"
+ #include "services/metrics/public/cpp/ukm_builders.h"
+ #include "services/network/public/cpp/connection_allowlist.h"
+@@ -198,6 +206,76 @@
+ 
+ namespace {
+ 
++// Public address that this profile shows, from --fingerprint-webrtc-ip.
++const std::string& SylphieWebRtcAddress() {
++  static const base::NoDestructor<std::string> address([] {
++    std::string value =
++        base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
++            "fingerprint-webrtc-ip");
++    return base::ContainsOnlyChars(value, "0123456789abcdefABCDEF.:")
++               ? value
++               : std::string();
++  }());
++  return *address;
++}
++
++// Name that hides the local address. Chrome also keeps it for the whole page.
++const std::string& SylphieLocalName() {
++  static const base::NoDestructor<std::string> name(base::StrCat(
++      {base::Uuid::GenerateRandomV4().AsLowercaseString(), ".local"}));
++  return *name;
++}
++
++std::string SylphieFoundation() {
++  return base::NumberToString(static_cast<uint32_t>(base::RandUint64()));
++}
++
++// One media section of an SDP: the lines [begin, end) of `lines`.
++struct SylphieSection {
++  size_t begin = 0;
++  size_t end = 0;
++  std::string mid;
++  std::string ufrag;
++  bool has_port = false;
++  bool is_port_unknown = false;
++};
++
++std::vector<std::string> SylphieSdpLines(const std::string& sdp) {
++  return base::SplitStringUsingSubstr(sdp, "\r\n", base::KEEP_WHITESPACE,
++                                      base::SPLIT_WANT_ALL);
++}
++
++std::vector<SylphieSection> SylphieSections(
++    const std::vector<std::string>& lines) {
++  std::vector<SylphieSection> sections;
++  std::string session_ufrag;
++  for (size_t i = 0; i < lines.size(); ++i) {
++    const std::string_view line = lines[i];
++    if (line.starts_with("m=")) {
++      const std::vector<std::string> words = base::SplitString(
++          line, " ", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL);
++      SylphieSection section;
++      section.begin = i;
++      section.ufrag = session_ufrag;
++      // Port 0 is a rejected section or one that travels inside another.
++      section.has_port = words.size() > 1 && words[1] != "0";
++      section.is_port_unknown = words.size() > 1 && words[1] == "9";
++      sections.push_back(section);
++    }
++    if (line.starts_with("a=ice-ufrag:")) {
++      const std::string ufrag(line.substr(12));
++      (sections.empty() ? session_ufrag : sections.back().ufrag) = ufrag;
++    }
++    if (!sections.empty()) {
++      sections.back().end = i + 1;
++      if (line.starts_with("a=mid:")) {
++        sections.back().mid = std::string(line.substr(6));
++      }
++    }
++  }
++  return sections;
++}
++
+ const char kSignalingStateClosedMessage[] =
+     "The RTCPeerConnection's signalingState is 'closed'.";
+ const char kModifiedSdpMessage[] =
+@@ -2650,11 +2728,13 @@
+   DCHECK(GetExecutionContext()->IsContextThread());
+   pending_local_description_ =
+       pending_local_description
+-          ? RTCSessionDescription::Create(pending_local_description)
++          ? WithSylphieCandidates(
++                RTCSessionDescription::Create(pending_local_description))
+           : nullptr;
+   current_local_description_ =
+       current_local_description
+-          ? RTCSessionDescription::Create(current_local_description)
++          ? WithSylphieCandidates(
++                RTCSessionDescription::Create(current_local_description))
+           : nullptr;
+   pending_remote_description_ =
+       pending_remote_description
+@@ -2670,9 +2750,220 @@
+     webrtc::PeerConnectionInterface::IceGatheringState new_state) {
+   DCHECK(!closed_);
+   DCHECK(GetExecutionContext()->IsContextThread());
++  if (new_state ==
++          webrtc::PeerConnectionInterface::kIceGatheringComplete &&
++      StartSylphieGathering()) {
++    return;  // ContinueSylphieGathering() reports the end.
++  }
+   ChangeIceGatheringState(new_state);
+ }
+ 
++bool RTCPeerConnection::StartSylphieGathering() {
++  if (SylphieWebRtcAddress().empty() || !peer_handler_ ||
++      peer_handler_->GetConfiguration().type !=
++          webrtc::PeerConnectionInterface::kAll) {
++    return false;
++  }
++  GetExecutionContext()
++      ->GetTaskRunner(TaskType::kNetworking)
++      ->PostDelayedTask(
++          FROM_HERE,
++          BindOnce(&RTCPeerConnection::ContinueSylphieGathering,
++                   WrapWeakPersistent(this), /*reflexive=*/false),
++          base::Milliseconds(base::RandIntInclusive(2, 9)));
++  return true;
++}
++
++void RTCPeerConnection::ContinueSylphieGathering(bool reflexive) {
++  if (closed_ || !peer_handler_ || !GetExecutionContext()) {
++    return;
++  }
++  // Address of the first server that would have answered with our address.
++  std::string url;
++  const auto& configuration = peer_handler_->GetConfiguration();
++  for (const auto& server : configuration.servers) {
++    for (const std::string& candidate_url : server.urls) {
++      if (url.empty() && (candidate_url.starts_with("stun:") ||
++                          (candidate_url.starts_with("turn:") &&
++                           !candidate_url.ends_with("transport=tcp")))) {
++        url = candidate_url;
++      }
++    }
++  }
++
++  sylphie_shows_reflexive_ = reflexive;
++  if (!reflexive) {
++    sylphie_candidates_.clear();
++    if (RTCSessionDescription* description = localDescription()) {
++      const std::vector<std::string> lines =
++          SylphieSdpLines(description->sdp().Utf8());
++      const bool is_offer =
++          description->type() &&
++          description->type()->AsEnum() == V8RTCSdpType::Enum::kOffer;
++      const bool only_first =
++          !is_offer || configuration.bundle_policy ==
++                           webrtc::PeerConnectionInterface::kBundlePolicyMaxBundle;
++      const std::string host_foundation = SylphieFoundation();
++      const std::string reflexive_foundation = SylphieFoundation();
++      int host_port = base::RandIntInclusive(49152, 65000);
++      int reflexive_port = base::RandIntInclusive(1024, 65000);
++      int index = -1;
++      for (const SylphieSection& section : SylphieSections(lines)) {
++        ++index;
++        if (!section.has_port || section.ufrag.empty()) {
++          continue;
++        }
++        SylphieCandidate candidate;
++        candidate.mid = section.mid;
++        candidate.index = index;
++        candidate.ufrag = section.ufrag;
++        candidate.host = base::StrCat(
++            {"candidate:", host_foundation, " 1 udp 2113937151 ",
++             SylphieLocalName(), " ", base::NumberToString(host_port),
++             " typ host generation 0"});
++        candidate.reflexive_port = reflexive_port;
++        if (!url.empty()) {
++          candidate.reflexive = base::StrCat(
++              {"candidate:", reflexive_foundation, " 1 udp 1677729535 ",
++               SylphieWebRtcAddress(), " ",
++               base::NumberToString(reflexive_port),
++               " typ srflx raddr 0.0.0.0 rport 0 generation 0"});
++        }
++        sylphie_candidates_.push_back(candidate);
++        host_port += 2;
++        ++reflexive_port;
++        if (only_first) {
++          break;
++        }
++      }
++    }
++  }
++
++  pending_local_description_ =
++      WithSylphieCandidates(pending_local_description_.Get());
++  current_local_description_ =
++      WithSylphieCandidates(current_local_description_.Get());
++  const std::vector<SylphieCandidate> candidates = sylphie_candidates_;
++  for (const SylphieCandidate& candidate : candidates) {
++    // A page may close the connection inside its event handler.
++    if (closed_) {
++      return;
++    }
++    const std::string& line = reflexive ? candidate.reflexive : candidate.host;
++    if (!line.empty()) {
++      DispatchSylphieCandidate(candidate, line, reflexive ? url : std::string());
++    }
++  }
++  if (closed_ || !GetExecutionContext()) {
++    return;
++  }
++  if (reflexive || url.empty() || candidates.empty()) {
++    ChangeIceGatheringState(
++        webrtc::PeerConnectionInterface::kIceGatheringComplete);
++    return;
++  }
++  // The answer of a STUN server takes one trip through the network.
++  GetExecutionContext()
++      ->GetTaskRunner(TaskType::kNetworking)
++      ->PostDelayedTask(
++          FROM_HERE,
++          BindOnce(&RTCPeerConnection::ContinueSylphieGathering,
++                   WrapWeakPersistent(this), /*reflexive=*/true),
++          base::Milliseconds(base::RandIntInclusive(35, 120)));
++}
++
++void RTCPeerConnection::DispatchSylphieCandidate(
++    const SylphieCandidate& candidate,
++    const std::string& line,
++    const std::string& url) {
++  MaybeDispatchEvent(RTCPeerConnectionIceEvent::Create(
++      RTCIceCandidate::Create(MakeGarbageCollected<RTCIceCandidatePlatform>(
++          String::FromUtf8(base::StrCat(
++              {line, " ufrag ", candidate.ufrag, " network-cost 999"})),
++          String::FromUtf8(candidate.mid),
++          static_cast<uint16_t>(candidate.index),
++          String::FromUtf8(candidate.ufrag),
++          url.empty() ? String() : String::FromUtf8(url)))));
++}
++
++RTCSessionDescription* RTCPeerConnection::WithSylphieCandidates(
++    RTCSessionDescription* description) const {
++  if (!description || sylphie_candidates_.empty() || !description->type()) {
++    return description;
++  }
++  const std::vector<std::string> lines =
++      SylphieSdpLines(description->sdp().Utf8());
++  const std::vector<SylphieSection> sections = SylphieSections(lines);
++  std::vector<std::string> result;
++  size_t next = 0;
++  bool changed = false;
++  for (const SylphieSection& section : sections) {
++    // Session lines, or nothing between two sections.
++    for (; next < section.begin; ++next) {
++      result.push_back(lines[next]);
++    }
++    const auto candidate = std::ranges::find_if(
++        sylphie_candidates_, [&section](const SylphieCandidate& item) {
++          return item.mid == section.mid && item.ufrag == section.ufrag;
++        });
++    if (candidate == sylphie_candidates_.end() || !section.has_port) {
++      continue;  // The next turn, or the end, copies these lines.
++    }
++    const std::string host =
++        base::StrCat({"a=", candidate->host, " network-cost 999"});
++    const std::string reflexive =
++        candidate->reflexive.empty() || !sylphie_shows_reflexive_
++            ? std::string()
++            : base::StrCat({"a=", candidate->reflexive, " network-cost 999"});
++    // Candidates go after "c=" and "a=rtcp:", as WebRTC writes them.
++    size_t insert_after = section.begin;
++    for (size_t i = section.begin; i < section.end; ++i) {
++      if (lines[i].starts_with("c=") || lines[i].starts_with("a=rtcp:")) {
++        insert_after = i;
++      }
++    }
++    for (; next < section.end; ++next) {
++      std::string line = lines[next];
++      if (line == host || (!reflexive.empty() && line == reflexive)) {
++        continue;  // Already there from the step before.
++      }
++      if (!reflexive.empty()) {
++        // Port 9 and 0.0.0.0 mean that no address is known yet.
++        if (next == section.begin && section.is_port_unknown) {
++          base::ReplaceFirstSubstringAfterOffset(
++              &line, 0, " 9 ",
++              base::StrCat({" ",
++                            base::NumberToString(candidate->reflexive_port),
++                            " "}));
++        } else if (line == "c=IN IP4 0.0.0.0") {
++          const bool is_ipv6 =
++              SylphieWebRtcAddress().find(':') != std::string::npos;
++          line = base::StrCat(
++              {is_ipv6 ? "c=IN IP6 " : "c=IN IP4 ", SylphieWebRtcAddress()});
++        }
++      }
++      result.push_back(line);
++      if (next == insert_after) {
++        result.push_back(host);
++        if (!reflexive.empty()) {
++          result.push_back(reflexive);
++        }
++        changed = true;
++      }
++    }
++  }
++  for (; next < lines.size(); ++next) {
++    result.push_back(lines[next]);
++  }
++  if (!changed) {
++    return description;
++  }
++  return RTCSessionDescription::Create(
++      MakeGarbageCollected<RTCSessionDescriptionPlatform>(
++          description->type()->AsString(),
++          String::FromUtf8(base::JoinString(result, "\r\n"))));
++}
++
+ void RTCPeerConnection::DidChangePeerConnectionState(
+     webrtc::PeerConnectionInterface::PeerConnectionState new_state) {
+   DCHECK(!closed_);
+--- a/third_party/blink/renderer/modules/peerconnection/rtc_peer_connection.h
++++ b/third_party/blink/renderer/modules/peerconnection/rtc_peer_connection.h
+@@ -34,7 +34,9 @@
+ #include <cstdint>
+ #include <memory>
+ #include <optional>
++#include <string>
+ #include <utility>
++#include <vector>
+ 
+ #include "base/functional/callback.h"
+ #include "base/functional/callback_forward.h"
+@@ -482,6 +484,25 @@
+ 
+   void CloseInternal();
+ 
++  // Sylphie Browser: ICE candidates made only of --fingerprint-webrtc-ip and
++  // random numbers, for a profile whose traffic cannot leave through UDP. They
++  // are never given to WebRTC and nothing listens on them.
++  struct SylphieCandidate {
++    std::string mid;
++    int index = 0;
++    std::string ufrag;
++    std::string host;
++    std::string reflexive;
++    int reflexive_port = 0;
++  };
++  bool StartSylphieGathering();
++  void ContinueSylphieGathering(bool reflexive);
++  void DispatchSylphieCandidate(const SylphieCandidate& candidate,
++                                const std::string& line,
++                                const std::string& url);
++  RTCSessionDescription* WithSylphieCandidates(
++      RTCSessionDescription* description) const;
++
+   DOMException* checkSdpForStateErrors(ExecutionContext*,
+                                        const ParsedSessionDescription&);
+ 
+@@ -510,6 +531,9 @@
+   // Used to report first-connect usage metrics exactly once per connection.
+   bool was_ever_connected_ = false;
+ 
++  std::vector<SylphieCandidate> sylphie_candidates_;
++  bool sylphie_shows_reflexive_ = false;
++
+   // A map containing any track that is in use by the peer connection. This
+   // includes tracks of |rtp_senders_| and |rtp_receivers_|.
+   HeapHashMap<WeakMember<MediaStreamComponent>, WeakMember<MediaStreamTrack>>
+--- a/ui/display/display_util.cc
++++ b/ui/display/display_util.cc
+@@ -4,7 +4,13 @@
+ 
+ #include "ui/display/display_util.h"
+ 
++#include <string>
++#include <vector>
++
++#include "base/command_line.h"
+ #include "base/notreached.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_split.h"
+ #include "build/build_config.h"
+ #include "ui/display/display.h"
+ #include "ui/display/screen.h"
+@@ -12,11 +18,37 @@
+ namespace display {
+ 
+ // static
++gfx::Size DisplayUtil::GetSylphieScreenSize() {
++  static const gfx::Size size = [] {
++    const std::vector<std::string> parts = base::SplitString(
++        base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
++            "fingerprint-screen"),
++        "x", base::TRIM_WHITESPACE, base::SPLIT_WANT_ALL);
++    int width = 0;
++    int height = 0;
++    if (parts.size() != 2 || !base::StringToInt(parts[0], &width) ||
++        !base::StringToInt(parts[1], &height) || width < 640 || height < 480 ||
++        width > 16384 || height > 16384) {
++      return gfx::Size();
++    }
++    return gfx::Size(width, height);
++  }();
++  return size;
++}
++
++// static
+ void DisplayUtil::DisplayToScreenInfo(ScreenInfo* screen_info,
+                                       const Display& display) {
+   screen_info->rect = display.bounds();
+   // TODO(husky): Remove any Android system controls from availableRect.
+   screen_info->available_rect = display.work_area();
++  if (const gfx::Size chosen = GetSylphieScreenSize(); !chosen.IsEmpty()) {
++    screen_info->rect.set_size(chosen);
++    screen_info->available_rect =
++        gfx::Rect(screen_info->rect.origin(),
++                  gfx::Size(chosen.width(),
++                            chosen.height() - kSylphieTaskbarHeight));
++  }
+   screen_info->device_scale_factor = display.device_scale_factor();
+   screen_info->text_scale_multiplier = display.text_scale_multiplier();
+   screen_info->display_color_spaces = display.GetColorSpaces();
+@@ -51,7 +83,8 @@
+   // info caches, not local-process info, for child frames and Mac's shim.
+   auto* screen = Screen::Get();
+   // Some tests are run with no Screen initialized.
+-  screen_info->is_extended = screen && screen->GetNumDisplays() > 1;
++  screen_info->is_extended = screen && screen->GetNumDisplays() > 1 &&
++                             GetSylphieScreenSize().IsEmpty();
+   screen_info->is_primary =
+       screen && (screen->GetPrimaryDisplay().id() == display.id());
+   screen_info->is_internal = display.IsInternal();
+--- a/ui/display/display_util.h
++++ b/ui/display/display_util.h
+@@ -8,12 +8,19 @@
+ #include "ui/display/display.h"
+ #include "ui/display/display_export.h"
+ #include "ui/display/screen_info.h"
++#include "ui/gfx/geometry/size.h"
+ #include "ui/gfx/native_ui_types.h"
+ 
+ namespace display {
+ 
++// Height of the taskbar in a Windows 11 without changes.
++inline constexpr int kSylphieTaskbarHeight = 48;
++
+ class DISPLAY_EXPORT DisplayUtil {
+  public:
++  // Screen from --fingerprint-screen=<width>x<height>, or an empty size.
++  static gfx::Size GetSylphieScreenSize();
++
+   static void DisplayToScreenInfo(display::ScreenInfo* screen_info,
+                                   const display::Display& display);
+ 
+--- a/ui/views/win/hwnd_message_handler.cc
++++ b/ui/views/win/hwnd_message_handler.cc
+@@ -57,6 +57,7 @@
+ #include "ui/base/win/session_change_observer.h"
+ #include "ui/base/win/touch_input.h"
+ #include "ui/base/win/win_cursor.h"
++#include "ui/display/display_util.h"
+ #include "ui/display/screen.h"
+ #include "ui/display/types/display_constants.h"
+ #include "ui/display/win/dpi.h"
+@@ -2350,6 +2351,24 @@
+     minmax_info->ptMaxTrackSize.x = max_window_size.width();
+     minmax_info->ptMaxTrackSize.y = max_window_size.height();
+   }
++
++  // Sylphie Browser: a window larger than the screen of the profile would give
++  // the screen away. Windows adds the invisible borders outside of the screen.
++  if (const gfx::Size screen = display::DisplayUtil::GetSylphieScreenSize();
++      !screen.IsEmpty()) {
++    const gfx::Size limit = delegate_->DIPToScreenSize(gfx::Size(
++        screen.width(), screen.height() - display::kSylphieTaskbarHeight));
++    const int border = std::clamp(
++        static_cast<int>(-minmax_info->ptMaxPosition.x), 0, 32);
++    const LONG width = limit.width() + 2 * border;
++    const LONG height = limit.height() + 2 * border;
++    minmax_info->ptMaxSize.x = std::min(minmax_info->ptMaxSize.x, width);
++    minmax_info->ptMaxSize.y = std::min(minmax_info->ptMaxSize.y, height);
++    minmax_info->ptMaxTrackSize.x =
++        std::min(minmax_info->ptMaxTrackSize.x, width);
++    minmax_info->ptMaxTrackSize.y =
++        std::min(minmax_info->ptMaxTrackSize.y, height);
++  }
+   SetMsgHandled(FALSE);
+ }
+ 
