@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
-Regenerates branding/assets from branding/logo.svg.
+Regenerates branding/assets: the program icon from branding/icon.svg (icon-small.svg for
+tiny sizes) and the artwork inside the browser from branding/logo.svg.
 
 Only needed when the logo changes. Requires Windows, Google Chrome and Pillow:
     pip install pillow
@@ -19,11 +20,14 @@ from PIL import Image, ImageDraw, ImageFont
 
 _ROOT = Path(__file__).resolve().parent.parent
 _SVG = _ROOT / 'logo.svg'
+_ICON = _ROOT / 'icon.svg'  # Taskbar, shortcuts and Start menu
+_ICON_SMALL = _ROOT / 'icon-small.svg'  # The same with a bigger face
 _THEME = _ROOT / 'assets' / 'chrome' / 'app' / 'theme'
 _CHROME = r'C:\Program Files\Google\Chrome\Application\chrome.exe'
 _FONT = r'C:\Windows\Fonts\seguisb.ttf'
 _ICON_SIZES = (16, 32, 48, 256)
 _SMALL = 32  # Up to this size the simplified drawing is used
+_ICON_SMALL_MAX = 48  # The same for the program icon
 
 
 def small_svg(svg):
@@ -57,9 +61,9 @@ def render(svg, size=1024):
             return image.convert('RGBA')
 
 
-def resized(image, size, small=None):
+def resized(image, size, small=None, limit=_SMALL):
     """Returns a square copy, using the simplified drawing for small sizes"""
-    if small and size <= _SMALL:
+    if small and size <= limit:
         image = small
     return image.resize((size, size), Image.Resampling.LANCZOS)
 
@@ -79,11 +83,11 @@ def _bmp_entry(image):
     return struct.pack('<IiiHHIIiiII', 40, width, height * 2, 1, 32, 0, len(pixels), 0, 0, 0, 0) + pixels + mask
 
 
-def save_ico(image, name, small=None):
+def save_ico(image, name, small=None, limit=_SMALL):
     """Saves an icon: bitmaps for small sizes and PNG for 256, as Chromium expects"""
     entries = []
     for size in _ICON_SIZES:
-        scaled = resized(image, size, small)
+        scaled = resized(image, size, small, limit)
         if size == 256:
             buffer = io.BytesIO()
             scaled.save(buffer, 'PNG', optimize=True)
@@ -131,6 +135,8 @@ def main():
     svg = _SVG.read_text(encoding='utf-8')
     logo = render(svg)
     small = render(small_svg(svg))
+    icon = render(_ICON.read_text(encoding='utf-8'))
+    icon_small = render(_ICON_SMALL.read_text(encoding='utf-8'))
     for size in (16, 24, 48, 64, 128, 256):
         save_png(resized(logo, size, small), f'chromium/product_logo_{size}.png')
     for scale in (1, 2):
@@ -139,12 +145,12 @@ def main():
             save_png(resized(logo, size * scale, small), f'{folder}/product_logo_{size}.png')
         save_png(wordmark(scale, '#5f6368'), f'{folder}/product_logo_name_22.png')
         save_png(wordmark(scale, '#ffffff'), f'{folder}/product_logo_name_22_white.png')
-    save_ico(logo, 'chromium/win/chromium.ico', small)
+    save_ico(icon, 'chromium/win/chromium.ico', icon_small, _ICON_SMALL_MAX)
     save_ico(logo, 'chromium/win/app_list.ico', small)
     save_ico(document_icon(logo), 'chromium/win/chromium_doc.ico')
     save_ico(document_icon(logo), 'chromium/win/chromium_pdf.ico')
-    save_png(padded(logo, 600, .5), 'chromium/win/tiles/Logo.png')
-    save_png(padded(logo, 176, .6), 'chromium/win/tiles/SmallLogo.png')
+    save_png(padded(icon, 600, .5), 'chromium/win/tiles/Logo.png')
+    save_png(padded(icon, 176, .6), 'chromium/win/tiles/SmallLogo.png')
     for name in ('product_logo.svg', 'product_logo_animation.svg'):
         shutil.copyfile(_SVG, _THEME / 'chromium' / name)
 

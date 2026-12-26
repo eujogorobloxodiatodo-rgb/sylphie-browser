@@ -11,6 +11,7 @@ Usage: python branding/apply_branding.py <path to chromium src>
 """
 
 import html
+import os
 import re
 import shutil
 import sys
@@ -186,6 +187,34 @@ def _apply_assets(src):
             raise BrandingError(f'Artwork no longer used by Chromium: {target}')
         shutil.copyfile(asset, target)
     print(f'{len(assets)} artwork files replaced')
+
+
+def update_assets(src):
+    """
+    Brings the artwork of an already branded tree up to date, so a new icon does not need a
+    whole new build. Resource scripts naming a changed file are touched: ninja may not know
+    that they embed it.
+    """
+    src = Path(src)
+    changed = set()
+    for asset in (path for path in _ASSETS.rglob('*') if path.is_file()):
+        target = src / asset.relative_to(_ASSETS)
+        if not target.is_file():
+            raise BrandingError(f'Artwork no longer used by Chromium: {target}')
+        if target.read_bytes() != asset.read_bytes():
+            shutil.copyfile(asset, target)
+            changed.add(asset.name.lower())
+    icons = {name for name in changed if name.endswith('.ico')}
+    scripts = []
+    if icons:
+        for script in (src / 'chrome').rglob('*.rc'):
+            text = script.read_bytes().replace(b'\0', b'').decode('latin-1').lower()
+            if any(name in text for name in icons):
+                os.utime(script)
+                scripts.append(script.relative_to(src).as_posix())
+        if not scripts:
+            raise BrandingError(f'No resource script uses {sorted(icons)}')
+    print(f'Artwork updated: {sorted(changed)}; resource scripts: {sorted(scripts)}')
 
 
 def apply_branding(src):

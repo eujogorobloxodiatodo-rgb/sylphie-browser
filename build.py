@@ -28,7 +28,7 @@ from _common import ENCODING, USE_REGISTRY, ExtractorEnum, get_logger
 sys.path.pop(0)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / 'branding'))
-from apply_branding import apply_branding
+from apply_branding import apply_branding, update_assets
 sys.path.pop(0)
 
 _ROOT_DIR = Path(__file__).resolve().parent
@@ -296,6 +296,7 @@ def main():
         )
 
     _update_sylphie_patches(source_tree)
+    update_assets(source_tree)
 
     # Check if rust-toolchain folder has been populated
     HOST_CPU_IS_64BIT = sys.maxsize > 2**32
