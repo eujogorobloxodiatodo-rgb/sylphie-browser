@@ -27,3 +27,4 @@ ungoogled-chromium/windows/windows-fix-typescript-lib-dom.patch
 sylphie/fingerprint-per-profile.patch
 sylphie/ordinary-computer.patch
 sylphie/webrtc-and-screen.patch
+sylphie/font-smoothing.patch

@@ -1,0 +1,27 @@
+# Font smoothing like in an ordinary Windows, even when it is off in this computer.
+#
+# --fingerprint-font-smoothing          ClearType, RGB order, only if Windows has it off
+# --fingerprint-font-smoothing=always   the same, whatever Windows says
+#
+# Applied after webrtc-and-screen.patch.
+
+--- a/ui/gfx/font_render_params_win.cc
++++ b/ui/gfx/font_render_params_win.cc
+@@ -119,6 +119,17 @@
+                              &chosen)) {
+       params_->text_gamma = FontUtilWin::ClampGamma(static_cast<float>(chosen));
+     }
++    // Without font smoothing, text has no gray levels: contrast and gamma do
++    // nothing, and every profile shares the same uncommon canvas. A computer
++    // that already smooths fonts keeps its own way, unless told "always".
++    if (command_line->HasSwitch("fingerprint-font-smoothing") &&
++        (!params_->antialiasing ||
++         command_line->GetSwitchValueASCII("fingerprint-font-smoothing") ==
++             "always")) {
++      params_->antialiasing = true;
++      params_->subpixel_positioning = true;
++      params_->subpixel_rendering = FontRenderParams::SUBPIXEL_RENDERING_RGB;
++    }
+ 
+     skia::LegacyDisplayGlobals::SetCachedParams(
+         FontRenderParams::SubpixelRenderingToSkiaPixelGeometry(
